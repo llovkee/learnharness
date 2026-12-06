@@ -40,6 +40,7 @@ import { prepareSubmissionImages, prepareSubmissionImageChannels, prepareProblem
 import { preparePluginProblemSubmission, requirePluginProblemTarget, type ProblemTypeResolver } from "./plugin-problems.ts";
 import { providerKeyPresent } from "./keys.ts";
 import { CLAUDE_CODE_PROVIDER } from "../core/contracts/claude-code.ts";
+import { ANTIGRAVITY_CLI_PROVIDER } from "../core/contracts/antigravity-cli.ts";
 import {
 	extractionEnabled,
 	graphToolsEnabled,
@@ -100,7 +101,9 @@ import type {CallUsage} from "../core/contracts.ts";
 /** Fresh check only at new background-run admission; never cancel a run
  * already in progress when the opt-in is switched off. */
 function connectionBackgroundAllowed(provider: string): boolean {
-	return subscriptionBackgroundAllowed(provider) && (provider !== CLAUDE_CODE_PROVIDER || providerKeyPresent(provider));
+	return subscriptionBackgroundAllowed(provider)
+		&& (provider !== CLAUDE_CODE_PROVIDER || providerKeyPresent(provider))
+		&& (provider !== ANTIGRAVITY_CLI_PROVIDER || providerKeyPresent(provider));
 }
 
 function settlementErrorText(error: unknown): string {
@@ -142,10 +145,13 @@ export const extraction = createExtractionPipeline({
 		if (providers.some((provider) => !provider)) return undefined;
 		const chatGPT = providers.includes("chatgpt");
 		const native = providers.find((provider) => provider !== "chatgpt" && isSubscriptionProvider(provider));
-		if (!chatGPT && !native) return undefined;
-		// The native provider IDs share one snapshot transport. Refresh each
-		// needed transport once, through the existing catalog owner.
-		return refreshConnectionCatalog(chatGPT && native ? undefined : chatGPT ? "chatgpt" : native);
+		const agy = providers.includes(ANTIGRAVITY_CLI_PROVIDER);
+		if (!chatGPT && !native && !agy) return undefined;
+		// Refresh each needed dynamic transport once, through the existing catalog owner.
+		const tasks: Promise<void>[] = [];
+		if (chatGPT || native) tasks.push(refreshConnectionCatalog(chatGPT && native ? undefined : chatGPT ? "chatgpt" : native));
+		if (agy) tasks.push(refreshConnectionCatalog(ANTIGRAVITY_CLI_PROVIDER));
+		return Promise.all(tasks).then(() => undefined);
 	},
 	// BYOK (owner, 2026-09-22): the extraction stages resolve the chain —
 	// role override → slot → NOTHING — read FRESH per stage call; an empty
@@ -323,6 +329,8 @@ export async function handleChatInput(
 		if (input.type === "steers" && !connectionBackgroundAllowed(conversation.provider)) {
 			return Response.json({ error: "Background use is off for this connection. Automatic follow-up remains deferred in its queue." }, { status: 403 });
 		}
+	} else if (conversation.provider === ANTIGRAVITY_CLI_PROVIDER) {
+		await refreshConnectionCatalog(ANTIGRAVITY_CLI_PROVIDER);
 	}
 	if (!providerKeyPresent(conversation.provider)) {
 		const envelope = providerKeyMissingEnvelope(conversation.provider, ["strong"]);
@@ -391,7 +399,7 @@ export async function handleChatInput(
 		// Retry's transient SDK prefix omits ALL tail failures. Keep the saved
 		// history in the metadata-only view so omission cannot revive a report
 		// invalidated by a genuine provider failure. New live responses win.
-		const saved = conversation.provider === CLAUDE_CODE_PROVIDER ? stores.chatStore.getChat(chatId)?.messages ?? [] : [];
+		const saved = conversation.provider === CLAUDE_CODE_PROVIDER || conversation.provider === ANTIGRAVITY_CLI_PROVIDER ? stores.chatStore.getChat(chatId)?.messages ?? [] : [];
 		const savedIds = new Set(saved.map((message) => message.id));
 		const reportHistory = saved.length ? [...saved, ...live.filter((message) => !savedIds.has(message.id))] : live;
 		const window = sideContextWindow(reportHistory, conversationEngine.model, contextWindow, input.type === "retry");
