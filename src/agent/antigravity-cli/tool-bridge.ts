@@ -140,7 +140,10 @@ function isAuthorized(header: string | undefined, expected: Buffer): boolean {
 	return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function createHttpServer(transport: StreamableHTTPServerTransport, authorization: string): http.Server {
+function createHttpServer(
+	handler: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>,
+	authorization: string,
+): http.Server {
 	const expected = Buffer.from(authorization);
 
 	const server = http.createServer((req, res) => {
@@ -149,7 +152,7 @@ function createHttpServer(transport: StreamableHTTPServerTransport, authorizatio
 			return;
 		}
 
-		transport.handleRequest(req, res).catch((error: unknown) => {
+		handler(req, res).catch((error: unknown) => {
 			console.error("antigravity-cli tool bridge request failed", error);
 			if (!res.headersSent) res.writeHead(500);
 			res.end();
@@ -239,64 +242,92 @@ export async function createAgyToolBridge(
 		});
 	};
 
-	const mcpServer = new Server({ name: AGY_BRIDGE_SERVER_NAME, version: "1.0.0" }, { capabilities: { tools: {} } });
-	mcpServer.setRequestHandler(ListToolsRequestSchema, () => ({ tools: tools.map(toMcpTool) }));
+	const sessions = new Map<string, { server: Server; transport: StreamableHTTPServerTransport }>();
 
-	mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-		const name = request.params.name;
-		if (!tools.some((tool) => tool.name === name)) {
-			const error = new McpError(ErrorCode.InvalidParams, "agy CLI requested an undeclared harness tool");
-			callbacks?.onError(error);
-			throw error;
-		}
-		const args = (request.params.arguments ?? {}) as JsonObject;
-		const matched = await waitForExpected(name, args, extra.signal);
-		if (!matched) {
-			if (closed || extra.signal.aborted) {
-				return { content: [{ type: "text", text: "MCP request cancelled" }], isError: true };
+	const createSession = async () => {
+		const mcpServer = new Server({ name: AGY_BRIDGE_SERVER_NAME, version: "1.0.0" }, { capabilities: { tools: {} } });
+		mcpServer.setRequestHandler(ListToolsRequestSchema, () => ({ tools: tools.map(toMcpTool) }));
+
+		mcpServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+			const name = request.params.name;
+			if (!tools.some((tool) => tool.name === name)) {
+				const error = new McpError(ErrorCode.InvalidParams, "agy CLI requested an undeclared harness tool");
+				callbacks?.onError(error);
+				throw error;
 			}
-			const error = new McpError(ErrorCode.InvalidParams, "agy CLI compatibility error: MCP call did not match an observed ACP tool call");
-			callbacks?.onError(error);
-			throw error;
+			const args = (request.params.arguments ?? {}) as JsonObject;
+			const matched = await waitForExpected(name, args, extra.signal);
+			if (!matched) {
+				if (closed || extra.signal.aborted) {
+					return { content: [{ type: "text", text: "MCP request cancelled" }], isError: true };
+				}
+				const error = new McpError(ErrorCode.InvalidParams, "agy CLI compatibility error: MCP call did not match an observed ACP tool call");
+				callbacks?.onError(error);
+				throw error;
+			}
+
+			// Periodically send MCP progress notifications when agy provides a progressToken
+			// so client-side MCP tool timeouts reset while waiting for learner input.
+			const progressToken = request.params._meta?.progressToken;
+			let heartbeatTimer: NodeJS.Timeout | undefined;
+			if (progressHeartbeatMs > 0 && (typeof progressToken === "string" || typeof progressToken === "number")) {
+				let tick = 0;
+				heartbeatTimer = setInterval(() => {
+					if (closed || extra.signal.aborted) return;
+					tick++;
+					void extra.sendNotification({
+						method: "notifications/progress",
+						params: { progressToken, progress: tick },
+					}).catch(() => {});
+				}, progressHeartbeatMs);
+				heartbeatTimer.unref();
+			}
+
+			const admittedCall: PendingAgyToolCall = { id: matched.id, name, arguments: args };
+			const result = queue.add(
+				admittedCall,
+				extra.signal,
+				callbacks?.onCancel,
+				() => { if (heartbeatTimer) clearInterval(heartbeatTimer); },
+			);
+			callbacks?.onCall();
+			return result;
+		});
+
+		const transport = new StreamableHTTPServerTransport({
+			sessionIdGenerator: () => randomUUID(),
+			onsessioninitialized: (sessionId) => {
+				sessions.set(sessionId, { server: mcpServer, transport });
+			},
+			onsessionclosed: (sessionId) => {
+				sessions.delete(sessionId);
+			},
+		});
+		await mcpServer.connect(transport);
+		return { server: mcpServer, transport };
+	};
+
+	const httpServer = createHttpServer(async (req, res) => {
+		const rawSessionId = req.headers["mcp-session-id"];
+		const sessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
+		if (sessionId) {
+			const existing = sessions.get(sessionId);
+			if (!existing) {
+				res.writeHead(404).end();
+				return;
+			}
+			await existing.transport.handleRequest(req, res);
+			return;
 		}
-
-		// Periodically send MCP progress notifications when agy provides a progressToken
-		// so client-side MCP tool timeouts reset while waiting for learner input.
-		const progressToken = request.params._meta?.progressToken;
-		let heartbeatTimer: NodeJS.Timeout | undefined;
-		if (progressHeartbeatMs > 0 && (typeof progressToken === "string" || typeof progressToken === "number")) {
-			let tick = 0;
-			heartbeatTimer = setInterval(() => {
-				if (closed || extra.signal.aborted) return;
-				tick++;
-				void extra.sendNotification({
-					method: "notifications/progress",
-					params: { progressToken, progress: tick },
-				}).catch(() => {});
-			}, progressHeartbeatMs);
-			heartbeatTimer.unref();
-		}
-
-		const admittedCall: PendingAgyToolCall = { id: matched.id, name, arguments: args };
-		const result = queue.add(
-			admittedCall,
-			extra.signal,
-			callbacks?.onCancel,
-			() => { if (heartbeatTimer) clearInterval(heartbeatTimer); },
-		);
-		callbacks?.onCall();
-		return result;
-	});
-
-	const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID() });
-	await mcpServer.connect(transport);
-
-	const httpServer = createHttpServer(transport, authorization);
+		// New MCP client initialization (initial connection or reconnect across multi-turn session).
+		const fresh = await createSession();
+		await fresh.transport.handleRequest(req, res);
+	}, authorization);
 	let port: number;
 	try {
 		({ port } = await listen(httpServer));
 	} catch (error) {
-		await mcpServer.close();
+		await Promise.all([...sessions.values()].map((s) => s.server.close()));
 		throw error;
 	}
 
@@ -332,7 +363,9 @@ export async function createAgyToolBridge(
 			waiters.clear();
 			queue.clear();
 			expectedQueue.length = 0;
-			await mcpServer.close();
+			const activeSessions = [...sessions.values()];
+			sessions.clear();
+			await Promise.all(activeSessions.map((s) => s.server.close().catch(() => {})));
 			await closeHttpServer(httpServer);
 		},
 	};

@@ -89,7 +89,7 @@ function toUnlabelledBlocks(content: string | (TextContent | ImageContent)[]): A
 	return content.map((block) => (block.type === "text" ? { type: "text", text: block.text } : toImageBlock(block)));
 }
 
-function toPromptBlocks(conversation: Message[]): AcpContentBlock[] {
+export function toAgyPromptBlocks(conversation: Message[]): AcpContentBlock[] {
 	const [first] = conversation;
 	const blocks = conversation.length === 1 && first?.role === "user"
 		? toUnlabelledBlocks(first.content)
@@ -107,6 +107,6 @@ export function toAgyInput(messages: Message[]): AgyInput {
 	return {
 		systemPrompt,
 		tools,
-		promptBlocks: toPromptBlocks(conversation),
+		promptBlocks: toAgyPromptBlocks(conversation),
 	};
 }

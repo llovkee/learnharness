@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { Type } from "typebox";
 import { normalizeContext, type Api, type AssistantMessage, type Message, type Model, type Tool } from "@earendil-works/pi-ai";
 import type { LhMessage } from "../src/core/native-messages.ts";
 import { ANTIGRAVITY_CLI_API, ANTIGRAVITY_CLI_PROVIDER, AntigravityCliError } from "../src/agent/antigravity-cli/constants.ts";
 import { clearAgyCatalogCache, getAgyModels, parseAgyModelsOutput, setAgyCatalogEntries } from "../src/agent/antigravity-cli/catalog.ts";
-import { createAntigravityCliStreamFunction } from "../src/agent/antigravity-cli/stream.ts";
+import { AGY_ACP_APP_DATA_DIR, clearIdleAgyProcesses, createAntigravityCliStreamFunction, toAgyAcpArgs } from "../src/agent/antigravity-cli/stream.ts";
+import { liveProcessIdleTimeoutMs } from "../src/agent/claude-code/live-processes.ts";
+
+afterEach(() => {
+	clearIdleAgyProcesses();
+});
 
 const TEST_MODEL: Model<Api> = {
 	id: "gemini-4-neon",
@@ -129,6 +134,27 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking carefully." } } } });
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Model=" + selectedModel + " images=" + receivedPrompt.filter(b => b.type === "image").length + " text=" + (receivedPrompt.find(b => b.type === "text")?.text ?? "") } } } });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 200, outputTokens: 20, cachedReadTokens: 50, cachedWriteTokens: 0, totalTokens: 270 } } });
+      return;
+    }
+    if (mode === "multi-turn-memory") {
+      const turnNum = (globalThis.__turnNum = (globalThis.__turnNum || 0) + 1);
+      const text = receivedPrompt.filter(b => b.type === "text").map(b => b.text).join("|");
+      const imgs = receivedPrompt.filter(b => b.type === "image").length;
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "usage_update", used: 1000 * turnNum, size: 1048576 } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn=" + turnNum + " imgs=" + imgs + " delta=" + text } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: turnNum > 1 ? 900 : 0, cachedWriteTokens: 0, totalTokens: 110 + (turnNum > 1 ? 900 : 0) } } });
+      return;
+    }
+    if (mode === "multi-turn-with-tools") {
+      const turnNum = (globalThis.__toolTurn = (globalThis.__toolTurn || 0) + 1);
+      const callId = "mt_call_" + turnNum;
+      const promptText = receivedPrompt.filter(b => b.type === "text").map(b => b.text).join("|");
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "tool_call", toolCallId: callId, name: "mcp_learnharness_ask_question", args: { prompt: "Q" + turnNum } } } });
+      const client = await openMcp();
+      const mcpRes = await client.callTool({ name: "ask_question", arguments: { prompt: "Q" + turnNum } });
+      await client.close();
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp-sess-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "t" + turnNum + ":" + promptText + ":" + (mcpRes.content?.[0]?.text ?? "") } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 150, outputTokens: 20, totalTokens: 170 } } });
       return;
     }
     if (mode === "hybrid-and-mcp") {
@@ -569,4 +595,150 @@ test("maps auth errors, stderr crashes, malformed JSON, invalid model, max_token
 	assert.equal(aborted.stopReason, "aborted");
 	await new Promise((r) => setTimeout(r, 150));
 	assert.equal(existsSync(cwds[0]!), false, "aborted turn must remove temp cwd");
+});
+
+test("toAgyAcpArgs isolates app-data-dir so LearnHarness never clutters interactive agy /resume", () => {
+	const args = toAgyAcpArgs();
+	assert.equal(args[0], "acp");
+	assert(args.includes("--include-default-customizations=false"));
+	const dirFlagIndex = args.indexOf("--app-data-dir");
+	assert(dirFlagIndex > 0, "must pass --app-data-dir");
+	assert.equal(args[dirFlagIndex + 1], AGY_ACP_APP_DATA_DIR);
+});
+
+test("reuses one live agy acp session across user follow-up turns (sending only new delta) and falls back cleanly on retry/model change", async (t) => {
+	setAgyCatalogEntries(parseAgyModelsOutput("gemini-4-neon-high   Gemini 4 Neon (High)\ngemini-4-neon-low   Gemini 4 Neon (Low)"));
+	t.after(() => clearAgyCatalogCache());
+
+	let spawns = 0;
+	const streamFn = createAntigravityCliStreamFunction((args, options) => {
+		spawns++;
+		return spawnFakeAcp("multi-turn-memory")(args, options);
+	});
+
+	const u1: Message = { role: "user", timestamp: 1, content: "First message" };
+	const a1 = await streamFn(TEST_MODEL, normalizeContext({
+		systemPrompt: "Tutor",
+		tools: [],
+		messages: [u1],
+	}), { sessionId: "mt-chat", reasoning: "high" }).result();
+	assert.equal(spawns, 1);
+	assert.equal(a1.stopReason, "stop");
+	assert.deepEqual(a1.content, [{ type: "text", text: "turn=1 imgs=0 delta=First message" }]);
+
+	// Turn 2: follow-up user message with image — must reuse the SAME live process and send ONLY u2!
+	const u2: Message = {
+		role: "user",
+		timestamp: 2,
+		content: [
+			{ type: "text", text: "Second message" },
+			{ type: "image", data: "AA==", mimeType: "image/png" },
+		],
+	};
+	const a2 = await streamFn(TEST_MODEL, normalizeContext({
+		systemPrompt: "Tutor",
+		tools: [],
+		messages: [u1, a1, u2],
+	}), { sessionId: "mt-chat", reasoning: "high" }).result();
+	assert.equal(spawns, 1, "follow-up turn must reuse parked idle agy acp process");
+	assert.equal(a2.stopReason, "stop");
+	assert.equal(a2.usage.cacheRead, 900);
+	assert.deepEqual(a2.content, [{ type: "text", text: "turn=2 imgs=1 delta=Second message" }]);
+
+	// Turn 3 with changed effort ("low") -> invalidates idle session, spawns fresh with full replay.
+	const u3: Message = { role: "user", timestamp: 3, content: "Third message" };
+	const a3 = await streamFn(TEST_MODEL, normalizeContext({
+		systemPrompt: "Tutor",
+		tools: [],
+		messages: [u1, a1, u2, a2, u3],
+	}), { sessionId: "mt-chat", reasoning: "low" }).result();
+	assert.equal(spawns, 2, "effort change must spawn a fresh process");
+	assert.equal(a3.stopReason, "stop");
+	const a3Text = a3.content[0];
+	assert(a3Text?.type === "text" && a3Text.text.startsWith("turn=1") && a3Text.text.includes("[user]\nFirst message") && a3Text.text.includes("Third message"));
+
+	// Retry (shorter history `[u1]`) -> invalidates idle session, spawns fresh.
+	const aRetry = await streamFn(TEST_MODEL, normalizeContext({
+		systemPrompt: "Tutor",
+		tools: [],
+		messages: [u1],
+	}), { sessionId: "mt-chat", reasoning: "low" }).result();
+	assert.equal(spawns, 3, "retry with shorter history must spawn a fresh process");
+	assert.equal(aRetry.stopReason, "stop");
+});
+
+test("reuses one live agy acp session across multi-turn user messages combined with MCP tool calls", async (t) => {
+	setAgyCatalogEntries(parseAgyModelsOutput("gemini-4-neon-high   Gemini 4 Neon (High)"));
+	t.after(() => clearAgyCatalogCache());
+
+	let spawns = 0;
+	const streamFn = createAntigravityCliStreamFunction((args, options) => {
+		spawns++;
+		return spawnFakeAcp("multi-turn-with-tools")(args, options);
+	});
+
+	const u1: Message = { role: "user", timestamp: 1, content: "Topic 1" };
+	const t1Call = await streamFn(TEST_MODEL, normalizeContext({ systemPrompt: "Tutor", tools: [ASK_TOOL], messages: [u1] }), { sessionId: "mt-tools", reasoning: "high" }).result();
+	assert.equal(t1Call.stopReason, "toolUse");
+	const tc1 = t1Call.content.find((b) => b.type === "toolCall")!;
+	const tr1: Message = { role: "toolResult", toolCallId: tc1.id, toolName: tc1.name, isError: false, timestamp: 2, content: [{ type: "text", text: "Ans1" }] };
+	const t1Done = await streamFn(TEST_MODEL, normalizeContext({ systemPrompt: "Tutor", tools: [ASK_TOOL], messages: [u1, t1Call, tr1] }), { sessionId: "mt-tools", reasoning: "high" }).result();
+	assert.equal(t1Done.stopReason, "stop");
+	assert.deepEqual(t1Done.content, [{ type: "text", text: "t1:Topic 1:Ans1" }]);
+
+	// User sends a brand-new message in the same chat; Turn 2 also calls an MCP tool on the SAME process!
+	const u2: Message = { role: "user", timestamp: 3, content: "Topic 2" };
+	const t2Call = await streamFn(TEST_MODEL, normalizeContext({ systemPrompt: "Tutor", tools: [ASK_TOOL], messages: [u1, t1Call, tr1, t1Done, u2] }), { sessionId: "mt-tools", reasoning: "high" }).result();
+	assert.equal(t2Call.stopReason, "toolUse");
+	const tc2 = t2Call.content.find((b) => b.type === "toolCall")!;
+	const tr2: Message = { role: "toolResult", toolCallId: tc2.id, toolName: tc2.name, isError: false, timestamp: 4, content: [{ type: "text", text: "Ans2" }] };
+	const t2Done = await streamFn(TEST_MODEL, normalizeContext({ systemPrompt: "Tutor", tools: [ASK_TOOL], messages: [u1, t1Call, tr1, t1Done, u2, t2Call, tr2] }), { sessionId: "mt-tools", reasoning: "high" }).result();
+	assert.equal(spawns, 1, "entire 2-turn conversation with MCP tools in each turn must stay on 1 live process");
+	assert.equal(t2Done.stopReason, "stop");
+	assert.deepEqual(t2Done.content, [{ type: "text", text: "t2:Topic 2:Ans2" }]);
+});
+
+test("idle parked sessions expire cleanly after idle timeout and LRU-evict past 4 concurrent chats", async (t) => {
+	setAgyCatalogEntries(parseAgyModelsOutput("gemini-4-neon-high   Gemini 4 Neon (High)"));
+	const prevTimeout = liveProcessIdleTimeoutMs.current;
+	t.after(() => {
+		liveProcessIdleTimeoutMs.current = prevTimeout;
+		clearAgyCatalogCache();
+	});
+
+	// 1. Idle timeout expiry
+	liveProcessIdleTimeoutMs.current = 80;
+	const cwds: string[] = [];
+	let spawns = 0;
+	const streamFn = createAntigravityCliStreamFunction((args, options) => {
+		spawns++;
+		return spawnFakeAcp("multi-turn-memory", cwds)(args, options);
+	});
+	const u1: Message = { role: "user", timestamp: 1, content: "Hello" };
+	const a1 = await streamFn(TEST_MODEL, normalizeContext({ systemPrompt: "Tutor", tools: [], messages: [u1] }), { sessionId: "expire-chat", reasoning: "high" }).result();
+	assert.equal(a1.stopReason, "stop");
+	assert.equal(spawns, 1);
+
+	await new Promise((r) => setTimeout(r, 220));
+	assert.equal(existsSync(cwds[0]!), false, "expired idle session must remove temp cwd");
+
+	const u2: Message = { role: "user", timestamp: 2, content: "Back later" };
+	const a2 = await streamFn(TEST_MODEL, normalizeContext({ systemPrompt: "Tutor", tools: [], messages: [u1, a1, u2] }), { sessionId: "expire-chat", reasoning: "high" }).result();
+	assert.equal(spawns, 2, "follow-up after idle expiry must cleanly spawn fresh process");
+	assert.equal(a2.stopReason, "stop");
+
+	// 2. LRU eviction when 5 distinct chats park idle (cap = 4)
+	liveProcessIdleTimeoutMs.current = 60_000;
+	const lruCwds: string[] = [];
+	const lruStream = createAntigravityCliStreamFunction(spawnFakeAcp("multi-turn-memory", lruCwds));
+	for (let i = 1; i <= 5; i++) {
+		const res = await lruStream(TEST_MODEL, normalizeContext({
+			systemPrompt: "Tutor",
+			tools: [],
+			messages: [{ role: "user", timestamp: i, content: `Chat ${i}` }],
+		}), { sessionId: `lru-chat-${i}`, reasoning: "high" }).result();
+		assert.equal(res.stopReason, "stop");
+	}
+	await new Promise((r) => setTimeout(r, 150));
+	assert.equal(existsSync(lruCwds[0]!), false, "oldest idle session must be LRU-evicted and cleaned up");
 });

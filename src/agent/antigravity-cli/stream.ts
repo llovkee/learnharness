@@ -21,7 +21,13 @@ import {
 import { externalCliEnv } from "../../core/auth-env.ts";
 import type { LhMessage } from "../../core/native-messages.ts";
 import { offerWorkerContinuation } from "../worker-request-admission.ts";
-import { addLiveProcess, getLiveProcess, removeLiveProcess, type LiveProcess } from "../claude-code/live-processes.ts";
+import {
+	addLiveProcess,
+	getLiveProcess,
+	liveProcessIdleTimeoutMs,
+	removeLiveProcess,
+	type LiveProcess,
+} from "../claude-code/live-processes.ts";
 import { configurationForReuse, conversationForReuse } from "../claude-code/reuse-context.ts";
 import { AcpClient, AcpRpcError } from "./acp-client.ts";
 import { clearAgyCatalogCache, resolveAgyModelSlug, toAgyEffort } from "./catalog.ts";
@@ -29,15 +35,75 @@ import { AntigravityCliError } from "./constants.ts";
 import { AgyLaunchError, createAgyLauncher, type RunAgy } from "./launch.ts";
 import { classifyAgyToolRequest, type AcpPermissionToolCall } from "./permissions.ts";
 import { createAgyToolBridge, type AgyToolBridge, type AgyToolBridgeOptions, type PendingAgyToolCall } from "./tool-bridge.ts";
-import { toAgyInput } from "./transcript.ts";
+import { toAgyInput, toAgyPromptBlocks, type AcpContentBlock } from "./transcript.ts";
 
 const ABORT_MESSAGE = "Request was aborted";
 const START_FAILED_MESSAGE = "agy CLI failed to start";
 const AUTH_ERROR_CODE = -32000;
 const STDERR_SNIPPET_LIMIT = 200;
 
+/** Separate agy app-data subdirectory so LearnHarness sessions never clutter interactive `agy /resume`. */
+export const AGY_ACP_APP_DATA_DIR = "learnharness-acp";
+
+/** Cap concurrent parked idle chat sessions to keep memory bounded across chat switches. */
+const MAX_IDLE_SESSIONS = 4;
+
 export function toAgyAcpArgs(): string[] {
-	return ["acp", "--include-default-customizations=false"];
+	return ["acp", "--include-default-customizations=false", "--app-data-dir", AGY_ACP_APP_DATA_DIR];
+}
+
+// Idle multi-turn ACP sessions parked after `end_turn`, keyed by insertion order for LRU eviction.
+const idleProcesses = new Map<AgyProcess, NodeJS.Timeout>();
+
+function removeIdleProcess(proc: AgyProcess): void {
+	const timer = idleProcesses.get(proc);
+	if (timer !== undefined) {
+		clearTimeout(timer);
+		idleProcesses.delete(proc);
+	}
+}
+
+function addIdleProcess(proc: AgyProcess): void {
+	removeIdleProcess(proc);
+	// Replace any older idle process for the same (owner, sessionId).
+	for (const existing of [...idleProcesses.keys()]) {
+		if (existing.owner === proc.owner && existing.sessionId === proc.sessionId) {
+			removeIdleProcess(existing);
+			existing.kill();
+		}
+	}
+	// Evict least-recently-used idle sessions when over cap.
+	while (idleProcesses.size >= MAX_IDLE_SESSIONS) {
+		const oldest = idleProcesses.keys().next().value as AgyProcess | undefined;
+		if (!oldest) break;
+		removeIdleProcess(oldest);
+		oldest.kill();
+	}
+	const timer = setTimeout(() => {
+		removeIdleProcess(proc);
+		proc.kill();
+	}, liveProcessIdleTimeoutMs.current);
+	timer.unref();
+	idleProcesses.set(proc, timer);
+}
+
+function takeIdleProcess(owner: symbol, sessionId: string | undefined): AgyProcess | null {
+	if (!sessionId) return null;
+	for (const proc of idleProcesses.keys()) {
+		if (proc.owner === owner && proc.sessionId === sessionId) {
+			removeIdleProcess(proc);
+			return proc;
+		}
+	}
+	return null;
+}
+
+/** Test/shutdown seam: cleanly close and kill all parked idle ACP sessions. */
+export function clearIdleAgyProcesses(): void {
+	for (const proc of [...idleProcesses.keys()]) {
+		removeIdleProcess(proc);
+		proc.kill();
+	}
 }
 
 function createOutput(model: Model<Api>): AssistantMessage {
@@ -291,6 +357,7 @@ class AgyProcess implements LiveProcess {
 	private stderr = "";
 	private closed = false;
 	private stopping = false;
+	private parkedKind: "tool-wait" | "turn-idle" | null = null;
 	private killTimer: NodeJS.Timeout | undefined;
 	private signal: AbortSignal | undefined;
 	private workerOwner: AbortSignal | undefined;
@@ -319,7 +386,7 @@ class AgyProcess implements LiveProcess {
 		});
 	}
 
-	async start(input: { systemPrompt: string; promptBlocks: unknown[]; modelSlug: string }, signal: AbortSignal | undefined): Promise<void> {
+	async start(input: { systemPrompt: string; promptBlocks: AcpContentBlock[]; modelSlug: string }, signal: AbortSignal | undefined): Promise<void> {
 		this.child.once("close", (code: number | null) => this.handleClose(`agy CLI exited with code ${code}`));
 		this.child.once("error", (error) => {
 			console.error("agy CLI process failed:", error);
@@ -369,42 +436,18 @@ class AgyProcess implements LiveProcess {
 				throw error;
 			}
 			if (this.stopping) return;
-
-			const promptResult = await this.rpc.request<AcpPromptResult>("session/prompt", {
-				sessionId: this.acpSessionId,
-				prompt: input.promptBlocks,
-			});
-			if (this.stopping) return;
-			if (this.turn.finished) {
-				// Parked process finished while waiting for learner/tool results (e.g. CLI-side MCP timeout).
-				// Retire silently without poisoning the next turn so continuation falls back to clean replay.
-				this.kill();
-				return;
-			}
-			this.turn.complete(promptResult);
-			if (this.acpSessionId) {
-				this.rpc.notify("session/close", { sessionId: this.acpSessionId });
-			}
-			this.kill();
 		} catch (error) {
-			if (this.stopping || this.closed) return;
-			if (this.turn.finished) {
-				// Parked process failed/disconnected while idle; retire cleanly for replay on next turn.
-				this.kill();
-				return;
-			}
-			if (error instanceof AcpRpcError && (error.code === AUTH_ERROR_CODE || /authentication required/i.test(error.message))) {
-				this.fail(AntigravityCliError.NotSignedIn);
-				return;
-			}
-			const message = error instanceof Error ? error.message : START_FAILED_MESSAGE;
-			this.fail(message);
+			this.handleRpcFailure(error);
+			return;
 		}
+
+		await this.runPrompt(input.promptBlocks);
 	}
 
-	canContinue(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
+	canContinueToolWait(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
 		const conversation = conversationForReuse(messages);
-		return !this.stopping && !this.closed && owner === this.owner && !!sessionId && sessionId === this.sessionId
+		return !this.stopping && !this.closed && this.parkedKind === "tool-wait"
+			&& owner === this.owner && !!sessionId && sessionId === this.sessionId
 			&& isDeepStrictEqual(configuration, this.configuration)
 			&& isDeepStrictEqual(conversation.slice(0, this.conversation.length), this.conversation)
 			&& conversation.length === this.conversation.length + this.admitted.length
@@ -413,8 +456,9 @@ class AgyProcess implements LiveProcess {
 			&& this.admitted.every((call) => results.some((result) => result.toolCallId === call.id && result.toolName === call.name));
 	}
 
-	continueTurn(turn: AgyTurn, messages: Message[], results: ToolResultMessage[], signal: AbortSignal | undefined): void {
+	continueToolTurn(turn: AgyTurn, messages: Message[], results: ToolResultMessage[], signal: AbortSignal | undefined): void {
 		removeLiveProcess(this);
+		this.parkedKind = null;
 		const admitted = this.admitted;
 		this.admitted = [];
 		this.conversation = structuredClone(conversationForReuse(messages));
@@ -431,6 +475,33 @@ class AgyProcess implements LiveProcess {
 		this.flushAdmissions();
 	}
 
+	canContinueNextPrompt(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[]): boolean {
+		if (this.stopping || this.closed || this.parkedKind !== "turn-idle") return false;
+		if (owner !== this.owner || !sessionId || sessionId !== this.sessionId) return false;
+		if (!isDeepStrictEqual(configuration, this.configuration)) return false;
+		const conversation = conversationForReuse(messages);
+		if (conversation.length <= this.conversation.length) return false;
+		if (!isDeepStrictEqual(conversation.slice(0, this.conversation.length), this.conversation)) return false;
+		const nonSystem = messages.filter((message) => message.role !== "system");
+		const delta = nonSystem.slice(this.conversation.length);
+		return delta.length > 0 && delta.every((message) => message.role === "user");
+	}
+
+	continueNextPrompt(turn: AgyTurn, messages: Message[], signal: AbortSignal | undefined): void {
+		removeIdleProcess(this);
+		this.parkedKind = null;
+		const nonSystem = messages.filter((message) => message.role !== "system");
+		const delta = nonSystem.slice(this.conversation.length);
+		this.conversation = structuredClone(conversationForReuse(messages));
+		this.turn = turn;
+		this.turn.setContextWindow(this.contextWindow);
+		this.turn.setUsedTokens(this.usedTokens);
+		this.workerOwner = undefined;
+		this.setSignal(signal);
+		if (this.stopping) return;
+		void this.runPrompt(toAgyPromptBlocks(delta));
+	}
+
 	handleBridgeCancel(): void {
 		if (this.stopping || this.closed) return;
 		if (this.turn.finished) {
@@ -441,6 +512,7 @@ class AgyProcess implements LiveProcess {
 	}
 
 	kill(): void {
+		this.parkedKind = null;
 		this.workerOwner = undefined;
 		this.setSignal(undefined);
 		this.stopChild();
@@ -474,6 +546,7 @@ class AgyProcess implements LiveProcess {
 		this.conversation.push(...structuredClone(conversationForReuse([this.turn.getMessage()])));
 
 		if (this.sessionId) {
+			this.parkedKind = "tool-wait";
 			addLiveProcess(this);
 			const parkedTurn = this.turn;
 			const request = this.signal;
@@ -489,6 +562,53 @@ class AgyProcess implements LiveProcess {
 		} else {
 			this.kill();
 		}
+	}
+
+	private async runPrompt(promptBlocks: AcpContentBlock[]): Promise<void> {
+		if (this.stopping || !this.acpSessionId) return;
+		try {
+			const promptResult = await this.rpc.request<AcpPromptResult>("session/prompt", {
+				sessionId: this.acpSessionId,
+				prompt: promptBlocks,
+			});
+			if (this.stopping) return;
+			if (this.turn.finished) {
+				// Parked process finished while waiting for learner/tool results (e.g. CLI-side MCP timeout).
+				// Retire silently without poisoning the next turn so continuation falls back to clean replay.
+				this.kill();
+				return;
+			}
+			this.turn.complete(promptResult);
+			const completed = this.turn.getMessage();
+			if (completed.stopReason === "stop" && this.sessionId && !this.stopping && !this.closed) {
+				// Keep the warmed-up ACP session alive for the next user turn in this chat so
+				// follow-ups skip process startup and hit native KV prompt caching.
+				this.conversation.push(...structuredClone(conversationForReuse([completed])));
+				this.parkedKind = "turn-idle";
+				this.workerOwner = undefined;
+				this.setSignal(undefined);
+				addIdleProcess(this);
+				return;
+			}
+			this.kill();
+		} catch (error) {
+			this.handleRpcFailure(error);
+		}
+	}
+
+	private handleRpcFailure(error: unknown): void {
+		if (this.stopping || this.closed) return;
+		if (this.turn.finished) {
+			// Parked process failed/disconnected while idle; retire cleanly for replay on next turn.
+			this.kill();
+			return;
+		}
+		if (error instanceof AcpRpcError && (error.code === AUTH_ERROR_CODE || /authentication required/i.test(error.message))) {
+			this.fail(AntigravityCliError.NotSignedIn);
+			return;
+		}
+		const message = error instanceof Error ? error.message : START_FAILED_MESSAGE;
+		this.fail(message);
 	}
 
 	private readonly abort = () => {
@@ -508,8 +628,12 @@ class AgyProcess implements LiveProcess {
 
 	private stopChild(): void {
 		removeLiveProcess(this);
+		removeIdleProcess(this);
 		if (this.stopping || this.closed) return;
 		this.stopping = true;
+		if (this.acpSessionId) {
+			this.rpc.notify("session/close", { sessionId: this.acpSessionId });
+		}
 		this.rpc.close("agy CLI stopped");
 		this.child.kill();
 		this.killTimer = setTimeout(() => this.child.kill("SIGKILL"), 1000);
@@ -599,9 +723,11 @@ class AgyProcess implements LiveProcess {
 	private handleClose(message: string): void {
 		if (this.closed) return;
 		this.closed = true;
+		this.parkedKind = null;
 		this.rpc.close(message);
 		clearTimeout(this.killTimer);
 		removeLiveProcess(this);
+		removeIdleProcess(this);
 		this.setSignal(undefined);
 		if (this.stderr.trim()) console.error("agy CLI stderr:", this.stderr.trim());
 		this.turn.fail(formatCloseError(message, this.stderr), "error");
@@ -611,7 +737,7 @@ class AgyProcess implements LiveProcess {
 	}
 }
 
-function continueLiveProcess(
+function continueToolWaitProcess(
 	turn: AgyTurn,
 	owner: symbol,
 	sessionId: string | undefined,
@@ -627,11 +753,29 @@ function continueLiveProcess(
 	if (!(process instanceof AgyProcess)) return false;
 	const trailing = messages.slice(assistantIndex + 1);
 	const results = trailing.filter((message) => message.role === "toolResult");
-	if (trailing.length !== results.length || !process.canContinue(owner, sessionId, configuration, messages, results)) {
+	if (trailing.length !== results.length || !process.canContinueToolWait(owner, sessionId, configuration, messages, results)) {
 		process.kill();
 		return false;
 	}
-	process.continueTurn(turn, messages, results, signal);
+	process.continueToolTurn(turn, messages, results, signal);
+	return true;
+}
+
+function continueIdleSessionProcess(
+	turn: AgyTurn,
+	owner: symbol,
+	sessionId: string | undefined,
+	configuration: unknown,
+	messages: Message[],
+	signal: AbortSignal | undefined,
+): boolean {
+	const process = takeIdleProcess(owner, sessionId);
+	if (!process) return false;
+	if (!process.canContinueNextPrompt(owner, sessionId, configuration, messages)) {
+		process.kill();
+		return false;
+	}
+	process.continueNextPrompt(turn, messages, signal);
 	return true;
 }
 
@@ -715,7 +859,10 @@ export function createAntigravityCliStreamFunction(
 		const effort = toAgyEffort(options?.reasoning) ?? "default";
 		const configuration = { request: configurationForReuse(model, context, effort), env };
 
-		if (continueLiveProcess(turn, owner, options?.sessionId, configuration, context.messages, options?.signal)) {
+		if (continueToolWaitProcess(turn, owner, options?.sessionId, configuration, context.messages, options?.signal)) {
+			return stream;
+		}
+		if (continueIdleSessionProcess(turn, owner, options?.sessionId, configuration, context.messages, options?.signal)) {
 			return stream;
 		}
 
